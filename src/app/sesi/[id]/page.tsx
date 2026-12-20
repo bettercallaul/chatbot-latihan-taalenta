@@ -1,5 +1,6 @@
 "use client";
 
+import { AccountProgress } from "@/components/account-progress";
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import { Suspense, useCallback, useEffect, useRef, useState } from "react";
@@ -13,8 +14,7 @@ import {
   listMessages,
   listMistakes,
   saveAnalysis,
-  setMessageVerdict,
-  updateSession,
+  finishSession,
 } from "@/lib/db";
 import {
   SKILL_LABEL,
@@ -41,6 +41,9 @@ function ChatRoom({ sid }: { sid: string }) {
   const [messages, setMessages] = useState<ChatMessage[] | null>(null);
   const [draft, setDraft] = useState("");
   const [streaming, setStreaming] = useState(false);
+  const [earned, setEarned] = useState(0);
+  const [assessing, setAssessing] = useState(false);
+  const [sending, setSending] = useState(false);
   const [ending, setEnding] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -136,6 +139,8 @@ function ChatRoom({ sid }: { sid: string }) {
   /** Analisis jawaban di latar belakang: simpan kesalahan, kosakata, dan sesuaikan level. */
   async function analyze(tutorMessage: string, answer: ChatMessage, tutorFeedback: string) {
     if (!user || !session || !profileRef.current) return;
+    if (!answer.id) return;
+    setAssessing(true);
     try {
       const result = await analyzeAnswer({
         tutorMessage,
@@ -144,13 +149,18 @@ function ChatRoom({ sid }: { sid: string }) {
         focus: session.focus,
         reviewMistakes: review.map(({ id, skill, wrong, correct }) => ({ id, skill, wrong, correct })),
       });
-      const { profile: next, changed } = await saveAnalysis(user.uid, profileRef.current, result);
+      const saved = await saveAnalysis(user.uid, sid, answer.id, {
+        ...result,
+        resolvedMistakeIds: result.resolvedMistakeIds.filter((id) => review.some((m) => m.id === id)),
+      });
+      if (!saved) return;
+      const { profile: next, changed, earned } = saved;
+      setEarned(earned);
       setProfile(next);
 
       if (result.verdict !== "bukan_jawaban" && answer.id) {
-        await setMessageVerdict(user.uid, sid, answer.id, result.verdict);
         setMessages((prev) =>
-          prev?.map((m) => (m.id === answer.id ? { ...m, verdict: result.verdict } : m)) ?? prev,
+          prev?.map((m) => (m.id === answer.id ? { ...m, verdict: result.verdict, earnedXP: earned } : m)) ?? prev,
         );
       }
       if (result.resolvedMistakeIds.length) {
@@ -169,13 +179,17 @@ function ChatRoom({ sid }: { sid: string }) {
       if (result.vocab.length) notes.push(`📝 ${result.vocab.length} kosakata baru disimpan`);
       if (notes.length) setNotice(notes.join(" · "));
     } catch {
-      // Analisis gagal tidak mengganggu latihan; cukup lewati.
+      setNotice("Jawaban belum bisa dinilai. XP belum tercatat.");
+    } finally {
+      setAssessing(false);
     }
   }
 
   async function send() {
     const text = draft.trim();
-    if (!text || !user || !messages || streaming) return;
+    if (!text || !user || !messages || streaming || sending || ending || assessing) return;
+    setSending(true);
+    setEarned(0);
     setDraft("");
     setNotice(null);
 
@@ -184,9 +198,11 @@ function ChatRoom({ sid }: { sid: string }) {
       userMsg.id = await addMessage(user.uid, sid, userMsg);
     } catch {
       setError("Gagal menyimpan pesan. Cek koneksi internet.");
+      setSending(false);
       setDraft(text);
       return;
     }
+    setSending(false);
     await respond([...messages, userMsg]);
   }
 
@@ -207,15 +223,18 @@ function ChatRoom({ sid }: { sid: string }) {
   async function endSession() {
     if (!user || !messages) return;
     setEnding(true);
+    const summary = messages.some((m) => m.role === "user")
+      ? await summarizeSession(messages).catch(() => ({}))
+      : {};
     try {
-      if (messages.some((m) => m.role === "user")) {
-        const { title, summary } = await summarizeSession(messages);
-        await updateSession(user.uid, sid, { title, summary });
-      }
+      const saved = await finishSession(user.uid, sid, summary);
+      setProfile(saved.profile);
+      if (saved.earned) sessionStorage.setItem("sessionBonus:" + user.uid, String(saved.earned));
+      router.push("/belajar");
     } catch {
-      // Ringkasan opsional; tetap keluar dari sesi
+      setEnding(false);
+      setError("Gagal menyelesaikan sesi. Coba lagi.");
     }
-    router.push("/belajar");
   }
 
   if (error && !messages) {
@@ -247,10 +266,11 @@ function ChatRoom({ sid }: { sid: string }) {
             {material ? ` · Materi: ${material.title}` : ""}
           </p>
         </div>
-        <Button variant="ghost" onClick={endSession} disabled={ending || streaming} className="px-3">
+        <Button variant="ghost" onClick={endSession} disabled={ending || streaming || assessing || sending} className="px-3">
           {ending ? "Merangkum…" : "Selesai"}
         </Button>
       </header>
+      <AccountProgress compact xp={profile?.xp} earned={earned} />
 
       <div className="flex-1 space-y-3 overflow-y-auto px-3 py-4" aria-live="polite">
         {messages.map((m, i) => (
@@ -272,7 +292,7 @@ function ChatRoom({ sid }: { sid: string }) {
             </div>
             {m.role === "user" && m.verdict && m.verdict !== "bukan_jawaban" && (
               <span className={`mt-1 rounded-full px-2 py-0.5 text-xs ${VERDICT_BADGE[m.verdict].cls}`}>
-                {VERDICT_BADGE[m.verdict].label}
+                {VERDICT_BADGE[m.verdict].label}{m.earnedXP ? ` · +${m.earnedXP} XP` : ""}
               </span>
             )}
           </div>
@@ -318,10 +338,10 @@ function ChatRoom({ sid }: { sid: string }) {
             }
           }}
           rows={1}
-          placeholder={streaming ? "Tutor sedang mengetik…" : "Tulis jawabanmu…"}
+          placeholder={assessing ? "Tutor sedang menilai…" : streaming ? "Tutor sedang mengetik…" : "Tulis jawabanmu…"}
           className="max-h-32 min-h-11 flex-1 resize-none rounded-xl border border-line bg-background px-3 py-2.5"
         />
-        <Button type="submit" disabled={!draft.trim() || streaming}>
+        <Button type="submit" disabled={!draft.trim() || streaming || sending || ending || assessing}>
           Kirim
         </Button>
       </form>

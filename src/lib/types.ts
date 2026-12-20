@@ -27,6 +27,7 @@ export type Goal = keyof typeof GOALS;
 export type SkillStat = { correct: number; wrong: number; streak: number };
 
 export type Profile = {
+  xp?: number;
   displayName: string;
   goal: Goal;
   levels: Record<Skill, Level>;
@@ -53,6 +54,7 @@ export type ChatMessage = {
   role: "user" | "assistant";
   content: string;
   createdAt: number;
+  earnedXP?: number;
   verdict?: Verdict;
 };
 

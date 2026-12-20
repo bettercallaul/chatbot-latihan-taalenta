@@ -13,9 +13,11 @@ import {
   setDoc,
   updateDoc,
   where,
+  runTransaction,
   writeBatch,
   type CollectionReference,
 } from "firebase/firestore";
+import { answerXP, sessionXP } from "./xp";
 import { fb } from "./firebase";
 import { applyVerdict, emptyStats } from "./levels";
 import type {
@@ -55,6 +57,7 @@ export async function createProfile(
     displayName,
     goal,
     levels,
+    xp: 0,
     stats: emptyStats(),
     onboarded: true,
     createdAt: Date.now(),
@@ -92,8 +95,18 @@ export async function listSessions(uid: string, max = 30): Promise<Session[]> {
   return snap.docs.map((d) => ({ id: d.id, ...d.data() }) as Session);
 }
 
-export async function updateSession(uid: string, sid: string, data: Partial<Session>) {
-  await updateDoc(doc(sub(uid, "sessions"), sid), { ...data, updatedAt: Date.now() });
+export async function finishSession(uid: string, sid: string, summary: Partial<Session>) {
+  const ref = doc(sub(uid, "sessions"), sid);
+  return runTransaction(fb().db, async (tx) => {
+    const session = (await tx.get(ref)).data();
+    if (!session) throw new Error("Sesi tidak ditemukan");
+    const earned = sessionXP(session);
+    const profile = (await tx.get(userDoc(uid))).data() as Profile;
+    const xp = (profile.xp ?? 0) + earned;
+    if (earned) tx.update(userDoc(uid), { xp });
+    tx.update(ref, { ...summary, updatedAt: Date.now(), ...(earned ? { bonusPaid: true } : {}) });
+    return { profile: { ...profile, xp }, earned };
+  });
 }
 
 export async function listMessages(uid: string, sid: string): Promise<ChatMessage[]> {
@@ -110,9 +123,7 @@ export async function addMessage(uid: string, sid: string, msg: ChatMessage): Pr
   return ref.id;
 }
 
-export async function setMessageVerdict(uid: string, sid: string, mid: string, verdict: string) {
-  await updateDoc(doc(messagesCol(uid, sid), mid), { verdict });
-}
+
 
 // ---------- Bank kesalahan & kosakata ----------
 
@@ -150,51 +161,67 @@ export async function deleteVocab(uid: string, id: string) {
  */
 export async function saveAnalysis(
   uid: string,
-  profile: Profile,
+  sid: string,
+  mid: string,
   result: AnalyzeResult,
-): Promise<{ profile: Profile; changed: "naik" | "turun" | null }> {
+) {
   const now = Date.now();
-  const batch = writeBatch(fb().db);
+  const message = doc(messagesCol(uid, sid), mid);
+  const words = (await listVocab(uid)).map((v) => v.word.trim().toLowerCase());
+  return runTransaction(fb().db, async (tx) => {
+    const saved = (await tx.get(message)).data();
+    if (!saved || saved.role !== "user" || saved.verdict) return null;
+    const profile = (await tx.get(userDoc(uid))).data() as Profile;
+    const resolved: string[] = [];
+    if (result.verdict !== "bukan_jawaban") {
+      for (const id of new Set(result.resolvedMistakeIds)) {
+        const mistake = await tx.get(doc(sub(uid, "mistakes"), id));
+        if (mistake.data()?.resolved === false) resolved.push(id);
+      }
+      tx.update(doc(sub(uid, "sessions"), sid), { hasAnswer: true });
+    }
+    const earned = answerXP(result.verdict, resolved.length);
+    tx.update(message, { verdict: result.verdict, earnedXP: earned });
+    const existing = new Set(words);
+    for (const m of result.mistakes) {
+      tx.set(doc(sub(uid, "mistakes")), {
+        skill: result.skill,
+        wrong: m.wrong,
+        correct: m.correct,
+        explanation: m.explanation,
+        createdAt: now,
+        resolved: false,
+      });
+    }
 
-  for (const m of result.mistakes) {
-    batch.set(doc(sub(uid, "mistakes")), {
-      skill: result.skill,
-      wrong: m.wrong,
-      correct: m.correct,
-      explanation: m.explanation,
-      createdAt: now,
-      resolved: false,
-    });
-  }
+    // Hindari kosakata dobel (cek kata yang sama, huruf kecil)
+    for (const v of result.vocab) {
+      const key = v.word.trim().toLowerCase();
+      if (!key || existing.has(key)) continue;
+      existing.add(key);
+      tx.set(doc(sub(uid, "vocab")), { ...v, createdAt: now });
+    }
 
-  // Hindari kosakata dobel (cek kata yang sama, huruf kecil)
-  const existing = new Set((await listVocab(uid)).map((v) => v.word.trim().toLowerCase()));
-  for (const v of result.vocab) {
-    const key = v.word.trim().toLowerCase();
-    if (!key || existing.has(key)) continue;
-    existing.add(key);
-    batch.set(doc(sub(uid, "vocab")), { ...v, createdAt: now });
-  }
+    for (const id of resolved) {
+      tx.update(doc(sub(uid, "mistakes"), id), { resolved: true });
+    }
 
-  for (const id of result.resolvedMistakeIds) {
-    batch.update(doc(sub(uid, "mistakes"), id), { resolved: true });
-  }
+    const skill = result.skill;
+    const { level, stat, changed } = applyVerdict(
+      profile.levels[skill],
+      profile.stats?.[skill] ?? { correct: 0, wrong: 0, streak: 0 },
+      result.verdict,
+    );
+    const next: Profile = {
+      ...profile,
+      xp: (profile.xp ?? 0) + earned,
+      levels: { ...profile.levels, [skill]: level },
+      stats: { ...emptyStats(), ...profile.stats, [skill]: stat },
+    };
+    tx.update(userDoc(uid), { xp: next.xp, levels: next.levels, stats: next.stats });
 
-  const skill = result.skill;
-  const { level, stat, changed } = applyVerdict(
-    profile.levels[skill],
-    profile.stats?.[skill] ?? { correct: 0, wrong: 0, streak: 0 },
-    result.verdict,
-  );
-  const next: Profile = {
-    ...profile,
-    levels: { ...profile.levels, [skill]: level },
-    stats: { ...emptyStats(), ...profile.stats, [skill]: stat },
-  };
-  batch.update(userDoc(uid), { levels: next.levels, stats: next.stats });
-
-  await batch.commit();
-  return { profile: next, changed };
+    return { profile: next, changed, earned };
+  });
 }
 
 // ---------- Materiku ----------

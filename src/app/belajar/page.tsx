@@ -1,5 +1,6 @@
 "use client";
 
+import { AccountProgress } from "@/components/account-progress";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
@@ -17,6 +18,18 @@ import {
 
 function Dashboard() {
   const { user, profile } = useAuth();
+  const [bonus, setBonus] = useState(0);
+  useEffect(() => {
+    if (!user) return;
+    const key = "sessionBonus:" + user.uid;
+    const value = Number(sessionStorage.getItem(key));
+    if (!value) return;
+    const timer = setTimeout(() => {
+      sessionStorage.removeItem(key);
+      setBonus(value);
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [user]);
   const router = useRouter();
   const [sessions, setSessions] = useState<Session[] | null>(null);
   const [materials, setMaterials] = useState<Material[]>([]);
@@ -65,6 +78,8 @@ function Dashboard() {
             : "Siap latihan 10–15 menit hari ini?"}
         </p>
       </div>
+
+      <AccountProgress xp={profile.xp} earned={bonus} />
 
       <Card className="space-y-4">
         <h2 className="font-semibold">Mulai sesi baru</h2>
@@ -123,7 +138,7 @@ function Dashboard() {
       </Card>
 
       <section className="space-y-2">
-        <h2 className="font-semibold">Level kamu</h2>
+        <h2 className="font-semibold">Level kemampuan</h2>
         <div className="grid grid-cols-2 gap-2">
           {SKILLS.map((s) => {
             const lv = profile.levels[s];
